@@ -1,0 +1,7 @@
+node_modules/
+mtl.db
+mtl.db-shm
+mtl.db-wal
+images/
+videos/
+.env
