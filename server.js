@@ -569,8 +569,10 @@ function readAddress(body) {
     landmark: s(b.landmark),
   };
   if (!data.name) return { error: "Enter your name" };
-  if (!/^[2569]\d{7}$/.test(data.phone)) {
-    return { error: "Enter a valid 8-digit Kuwait mobile number" };
+ const kuwaitOk = /^[2569]\d{7}$/.test(data.phone);
+  const intlOk = /^\+\d{1,4} \d{6,14}$/.test(data.phone);
+  if (!kuwaitOk && !intlOk) {
+    return { error: "Enter a valid mobile number" };
   }
   if (!GOVERNORATES.includes(data.governorate)) return { error: "Select a governorate" };
   if (!data.area) return { error: "Enter area" };
@@ -669,10 +671,23 @@ try {
   // column already exists
 }
 
+// ---- One-time: make product ids 4 digits (1 -> 1001, 2 -> 1002 ...) ----
+// Safe to run on every start: it only touches ids below 1000.
 try {
-  db.exec("ALTER TABLE orders ADD COLUMN prevStatus TEXT");
-} catch {
-  // column already exists
+  db.exec("BEGIN");
+  db.exec(`UPDATE order_items
+           SET productId = CAST(CAST(productId AS INTEGER) + 1000 AS TEXT)
+           WHERE CAST(productId AS INTEGER) < 1000`);
+  db.exec(`UPDATE products
+           SET groupId = CAST(CAST(groupId AS INTEGER) + 1000 AS TEXT)
+           WHERE groupId IS NOT NULL AND CAST(groupId AS INTEGER) < 1000`);
+  db.exec(`UPDATE products
+           SET id = CAST(CAST(id AS INTEGER) + 1000 AS TEXT)
+           WHERE CAST(id AS INTEGER) < 1000`);
+  db.exec("COMMIT");
+} catch (e) {
+  try { db.exec("ROLLBACK"); } catch {}
+  console.error("Product id migration failed:", e.message);
 }
 
 // Reads the token if one is sent, but does not require it (guest orders allowed)
@@ -1143,6 +1158,61 @@ app.delete("/admin/products/:id", requireAdminUser, (req, res) => {
   const r = db.prepare("DELETE FROM products WHERE id = ?").run(String(req.params.id));
   if (r.changes === 0) return res.status(404).json({ error: "Product not found" });
   res.json({ message: "Product deleted" });
+});
+
+// ---- Banners (home screen) ----
+// ---- Suggested products (from customers) ----
+db.exec(`
+  CREATE TABLE IF NOT EXISTS suggestions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    userId INTEGER,
+    name TEXT NOT NULL,
+    image TEXT DEFAULT '',
+    createdAt TEXT DEFAULT CURRENT_TIMESTAMP
+  )
+`);
+
+// Customer: send a suggestion (multipart: name + optional image)
+app.post("/suggestions", requireAuth, upload.single("image"), (req, res) => {
+  const name = String((req.body || {}).name || "").trim();
+  if (!name) {
+    if (req.file) { try { fs.unlinkSync(req.file.path); } catch {} }
+    return res.status(400).json({ error: "Enter the product name" });
+  }
+  if (name.length > 120) {
+    if (req.file) { try { fs.unlinkSync(req.file.path); } catch {} }
+    return res.status(400).json({ error: "Product name is too long" });
+  }
+  const image = req.file ? req.file.filename : "";
+  const r = db
+    .prepare("INSERT INTO suggestions (userId, name, image) VALUES (?, ?, ?)")
+    .run(req.user.id, name, image);
+  res.status(201).json({ id: Number(r.lastInsertRowid), name, image });
+});
+
+// Admin: all suggestions, newest first
+app.get("/admin/suggestions", requireAdminUser, (req, res) => {
+  const rows = db
+    .prepare(
+      `SELECT s.id, s.name, s.image, s.createdAt,
+              u.name AS userName, u.mobile AS userMobile, u.email AS userEmail
+       FROM suggestions s LEFT JOIN users u ON u.id = s.userId
+       ORDER BY s.id DESC`
+    )
+    .all();
+  res.json(
+    rows.map((r) => ({
+      ...r,
+      imageUrl: r.image ? `${BASE_URL}/images/${r.image}` : "",
+    }))
+  );
+});
+
+// Admin: delete a suggestion
+app.delete("/admin/suggestions/:id", requireAdminUser, (req, res) => {
+  const r = db.prepare("DELETE FROM suggestions WHERE id = ?").run(Number(req.params.id));
+  if (r.changes === 0) return res.status(404).json({ error: "Suggestion not found" });
+  res.json({ message: "Suggestion deleted" });
 });
 
 // ---- Banners (home screen) ----
