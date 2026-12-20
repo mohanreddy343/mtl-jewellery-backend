@@ -15,7 +15,7 @@ app.use("/images", express.static(path.join(process.env.DATA_DIR || __dirname, "
 app.use("/videos", express.static("videos"));
 
 // Change this if your laptop IP changes (run ipconfig to check)
-const BASE_URL = process.env.BASE_URL || "http://localhost:3000";
+const BASE_URL = process.env.BASE_URL || process.env.RENDER_EXTERNAL_URL || "http://localhost:3000";
 const DATA_DIR = process.env.DATA_DIR || __dirname;
 
 // Use a long random string in real use (set as an environment variable)
@@ -390,6 +390,9 @@ app.get("/categories/:id/products", (req, res) => {
 
 // "Send OTP" button
 app.post("/auth/send-otp", (req, res) => {
+  if (!DEV_OTP) {
+    return res.status(503).json({ error: "Mobile login is not available yet. Please use email." });
+  }
   const { mobile } = req.body || {};
   if (!mobile || !MOBILE_REGEX.test(mobile)) {
     return res.status(400).json({ error: "Enter a valid mobile number" });
@@ -1413,10 +1416,17 @@ $("load").onclick = load;
 </script></body></html>`);
 });
 
-if (process.env.ADMIN_EMAIL) {
-  const r = db.prepare("UPDATE users SET role = 'admin' WHERE email = ?")
-    .run(process.env.ADMIN_EMAIL.toLowerCase());
-  console.log(r.changes ? "Admin set for " + process.env.ADMIN_EMAIL : "Admin email not registered yet");
+if (process.env.ADMIN_EMAIL && process.env.ADMIN_PASSWORD) {
+  const adminEmail = process.env.ADMIN_EMAIL.trim().toLowerCase();
+  const hash = bcrypt.hashSync(String(process.env.ADMIN_PASSWORD), 10);
+  const u = db.prepare("SELECT id FROM users WHERE email = ?").get(adminEmail);
+  if (u) {
+    db.prepare("UPDATE users SET passwordHash = ?, role = 'admin' WHERE id = ?").run(hash, u.id);
+  } else {
+    db.prepare("INSERT INTO users (name, email, passwordHash, role) VALUES ('Admin', ?, ?, 'admin')")
+      .run(adminEmail, hash);
+  }
+  console.log("Admin account ready:", adminEmail);
 }
 const PORT = process.env.PORT || 3000;
 const server = app.listen(PORT, "0.0.0.0", () => {
