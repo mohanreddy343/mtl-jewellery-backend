@@ -11,11 +11,12 @@ const multer = require("multer");
 const app = express();
 app.use(cors());
 app.use(express.json());
-app.use("/images", express.static("images"));
+app.use("/images", express.static(path.join(process.env.DATA_DIR || __dirname, "images")));
 app.use("/videos", express.static("videos"));
 
 // Change this if your laptop IP changes (run ipconfig to check)
-const BASE_URL = "http://10.86.148.1:3000";
+const BASE_URL = process.env.BASE_URL || "http://localhost:3000";
+const DATA_DIR = process.env.DATA_DIR || __dirname;
 
 // Use a long random string in real use (set as an environment variable)
 const JWT_SECRET = process.env.JWT_SECRET || "change-this-to-a-long-random-string";
@@ -38,7 +39,7 @@ const products = [
 ];
 
 // ---- Database ----
-const db = new DatabaseSync("mtl.db");
+const db = new DatabaseSync(path.join(DATA_DIR, "mtl.db"));
 db.exec("PRAGMA busy_timeout = 5000;");
 db.exec("PRAGMA journal_mode = WAL;");
 
@@ -1124,7 +1125,7 @@ app.get("/admin/products", requireAdminUser, (req, res) => {
 });
 
 // ---- Image upload (admin) ----
-const IMAGES_DIR = path.join(__dirname, "images");
+const IMAGES_DIR = path.join(DATA_DIR, "images");
 fs.mkdirSync(IMAGES_DIR, { recursive: true });
 
 const IMAGE_EXTS = [".jpg", ".jpeg", ".png", ".webp", ".gif", ".heic", ".heif", ".bmp"];
@@ -1401,7 +1402,12 @@ $("load").onclick = load;
 </script></body></html>`);
 });
 
-const PORT = 3000;
+if (process.env.ADMIN_EMAIL) {
+  const r = db.prepare("UPDATE users SET role = 'admin' WHERE email = ?")
+    .run(process.env.ADMIN_EMAIL.toLowerCase());
+  console.log(r.changes ? "Admin set for " + process.env.ADMIN_EMAIL : "Admin email not registered yet");
+}
+const PORT = process.env.PORT || 3000;
 const server = app.listen(PORT, "0.0.0.0", () => {
   console.log(`Server running on http://localhost:${PORT}`);
 });

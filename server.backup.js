@@ -1,4 +1,4 @@
-const express = require("express");
+﻿const express = require("express");
 const cors = require("cors");
 const crypto = require("crypto");
 const bcrypt = require("bcryptjs");
@@ -6,6 +6,7 @@ const jwt = require("jsonwebtoken");
 const { DatabaseSync } = require("node:sqlite");
 const fs = require("fs");
 const path = require("path");
+const multer = require("multer");
 
 const app = express();
 app.use(cors());
@@ -14,7 +15,7 @@ app.use("/images", express.static("images"));
 app.use("/videos", express.static("videos"));
 
 // Change this if your laptop IP changes (run ipconfig to check)
-const BASE_URL = "http://localhost:3000";
+const BASE_URL = "http://10.46.22.1:3000";;
 
 // Use a long random string in real use (set as an environment variable)
 const JWT_SECRET = process.env.JWT_SECRET || "change-this-to-a-long-random-string";
@@ -30,7 +31,7 @@ const products = [
   { id: "4",  name: "Mechanical Gaming Keyboard RGB",        price: 1799, originalPrice: 2999, image: "", category: "Electronics", weight: "850g",  sku: "SKU004", discountPercentage: 40, quantity: 8,  posQuantity: 8 },
   { id: "5",  name: "Women's Running Sneakers Light Foam",   price: 799,  originalPrice: 1499, image: "", category: "Fashion",     weight: "300g",  sku: "SKU005", discountPercentage: 47, quantity: 20, posQuantity: 20 },
   { id: "6",  name: "Stainless Steel Water Bottle 1L",       price: 299,  originalPrice: 599,  image: "", category: "Home",        weight: "400g",  sku: "SKU006", discountPercentage: 50, quantity: 30, posQuantity: 30 },
-  { id: "7",  name: "SPF 50 Sunscreen Lotion 100ml",         price: 249,  originalPrice: 449,  image: "", category: "Beauty",      weight: "100ml", sku: "SKU007", discountPercentage: 44, quantity: 0,  posQuantity: 0 },
+  { id: "7",  name: "SPF 50 Sunscreen Lotion 100ml",         price: 249,  originalPrice: 449,  image: "", category: "Beauty",      weight: "100ml", sku: "SKU007", discountPercentage: 44, quantity: 10,  posQuantity:10 },
   { id: "8",  name: "Smart LED Desk Lamp USB Charging",      price: 599,  originalPrice: 999,  image: "", category: "Electronics", weight: "600g",  sku: "SKU008", discountPercentage: 40, quantity: 12, posQuantity: 12 },
   { id: "9",  name: "Cotton Bath Towel Set of 2 Soft",       price: 399,  originalPrice: 799,  image: "", category: "Home",        weight: "500g",  sku: "SKU009", discountPercentage: 50, quantity: 18, posQuantity: 18 },
   { id: "10", name: "Smartphone Tempered Glass Screen Guard", price: 99,  originalPrice: 199,  image: "", category: "Mobiles",     weight: "20g",   sku: "SKU010", discountPercentage: 50, quantity: 50, posQuantity: 50 },
@@ -38,6 +39,8 @@ const products = [
 
 // ---- Database ----
 const db = new DatabaseSync("mtl.db");
+db.exec("PRAGMA busy_timeout = 5000;");
+db.exec("PRAGMA journal_mode = WAL;");
 
 db.exec(`
   CREATE TABLE IF NOT EXISTS products (
@@ -112,6 +115,13 @@ db.exec(`
 // Link products to categories (safe to run every time)
 try {
   db.exec("ALTER TABLE products ADD COLUMN categoryId INTEGER");
+} catch {
+  // column already exists
+}
+
+// Sizes of one product (100g / 200g ...) share the same groupId
+try {
+  db.exec("ALTER TABLE products ADD COLUMN groupId TEXT");
 } catch {
   // column already exists
 }
@@ -274,9 +284,47 @@ app.get("/products", (req, res) => {
   const { category } = req.query;
   const rows =
     category && category !== "All"
-      ? db.prepare("SELECT * FROM products WHERE category = ?").all(category)
-      : db.prepare("SELECT * FROM products").all();
+            ? db
+          .prepare("SELECT * FROM products WHERE category = ? AND (groupId IS NULL OR groupId = id)")
+          .all(category)
+      : db.prepare("SELECT * FROM products WHERE groupId IS NULL OR groupId = id").all();
 
+    res.json(rows.map(withImageUrl));
+});
+
+// One product with all its sizes
+app.get("/products/:id", (req, res) => {
+  const p = db.prepare("SELECT * FROM products WHERE id = ?").get(String(req.params.id));
+  if (!p) return res.status(404).json({ error: "Product not found" });
+
+  const gid = p.groupId || p.id;
+  const variants = db
+    .prepare("SELECT * FROM products WHERE id = ? OR groupId = ? ORDER BY price, CAST(id AS INTEGER)")
+    .all(gid, gid);
+
+  res.json({
+    ...withImageUrl(p),
+    variants: variants.length > 1 ? variants.map(withImageUrl) : [],
+  });
+});
+
+// Similar products: same category, closest price first, without its own sizes
+app.get("/products/:id/similar", (req, res) => {
+  const p = db
+    .prepare("SELECT id, price, categoryId, groupId FROM products WHERE id = ?")
+    .get(String(req.params.id));
+  if (!p) return res.status(404).json({ error: "Product not found" });
+  if (p.categoryId == null) return res.json([]);
+
+  const gid = p.groupId || p.id;
+  const rows = db
+    .prepare(
+      `SELECT * FROM products
+       WHERE categoryId = ? AND COALESCE(groupId, id) != ?
+         AND (groupId IS NULL OR groupId = id)
+       ORDER BY ABS(price - ?) LIMIT 10`
+    )
+    .all(p.categoryId, gid, p.price);
   res.json(rows.map(withImageUrl));
 });
 
@@ -299,12 +347,16 @@ app.get("/categories", (req, res) => {
   const subs = db.prepare("SELECT id, name, image FROM categories WHERE parentId = ? ORDER BY id");
   const countProducts = db.prepare("SELECT COUNT(*) AS c FROM products WHERE categoryId = ?");
 
+   const catImg = (c) => ({
+    ...c,
+    imageUrl: c.image ? `${BASE_URL}/images/${c.image}` : "",
+  });
   res.json(
     parents.map((p) => ({
-      ...p,
+      ...catImg(p),
       productCount: countProducts.get(p.id).c,
       subcategories: subs.all(p.id).map((s) => ({
-        ...s,
+        ...catImg(s),
         productCount: countProducts.get(s.id).c,
       })),
     }))
@@ -322,10 +374,13 @@ app.get("/categories/:id/products", (req, res) => {
       ? db
           .prepare(
             `SELECT * FROM products
-             WHERE categoryId = ? OR categoryId IN (SELECT id FROM categories WHERE parentId = ?)`
+                          WHERE (categoryId = ? OR categoryId IN (SELECT id FROM categories WHERE parentId = ?))
+               AND (groupId IS NULL OR groupId = id)`
           )
           .all(id, id)
-      : db.prepare("SELECT * FROM products WHERE categoryId = ?").all(id);
+      : db
+          .prepare("SELECT * FROM products WHERE categoryId = ? AND (groupId IS NULL OR groupId = id)")
+          .all(id);
 
   res.json({ category: cat, products: rows.map(withImageUrl) });
 });
@@ -514,8 +569,10 @@ function readAddress(body) {
     landmark: s(b.landmark),
   };
   if (!data.name) return { error: "Enter your name" };
-  if (!/^[2569]\d{7}$/.test(data.phone)) {
-    return { error: "Enter a valid 8-digit Kuwait mobile number" };
+ const kuwaitOk = /^[2569]\d{7}$/.test(data.phone);
+  const intlOk = /^\+\d{1,4} \d{6,14}$/.test(data.phone);
+  if (!kuwaitOk && !intlOk) {
+    return { error: "Enter a valid mobile number" };
   }
   if (!GOVERNORATES.includes(data.governorate)) return { error: "Select a governorate" };
   if (!data.area) return { error: "Enter area" };
@@ -608,6 +665,31 @@ db.exec(`
   )
 `);
 
+try {
+  db.exec("ALTER TABLE orders ADD COLUMN prevStatus TEXT");
+} catch {
+  // column already exists
+}
+
+// ---- One-time: make product ids 4 digits (1 -> 1001, 2 -> 1002 ...) ----
+// Safe to run on every start: it only touches ids below 1000.
+try {
+  db.exec("BEGIN");
+  db.exec(`UPDATE order_items
+           SET productId = CAST(CAST(productId AS INTEGER) + 1000 AS TEXT)
+           WHERE CAST(productId AS INTEGER) < 1000`);
+  db.exec(`UPDATE products
+           SET groupId = CAST(CAST(groupId AS INTEGER) + 1000 AS TEXT)
+           WHERE groupId IS NOT NULL AND CAST(groupId AS INTEGER) < 1000`);
+  db.exec(`UPDATE products
+           SET id = CAST(CAST(id AS INTEGER) + 1000 AS TEXT)
+           WHERE CAST(id AS INTEGER) < 1000`);
+  db.exec("COMMIT");
+} catch (e) {
+  try { db.exec("ROLLBACK"); } catch {}
+  console.error("Product id migration failed:", e.message);
+}
+
 // Reads the token if one is sent, but does not require it (guest orders allowed)
 function optionalAuth(req, res, next) {
   const header = req.headers.authorization || "";
@@ -623,7 +705,7 @@ function optionalAuth(req, res, next) {
 }
 
 // Place an order. Body: { items: [{productId, qty}], address: {...}, paymentMethod }
-app.post("/orders", optionalAuth, (req, res) => {
+app.post("/orders", requireAuth, (req, res) => {
   const { items, address } = req.body || {};
   if (!Array.isArray(items) || items.length === 0) {
     return res.status(400).json({ error: "Cart is empty" });
@@ -709,6 +791,33 @@ app.get("/orders/my", requireAuth, (req, res) => {
   );
 });
 
+// Customer: cancel an order (only while Shipped or Out for delivery)
+app.post("/orders/:id/cancel", requireAuth, (req, res) => {
+  const id = Number(req.params.id);
+  const o = db.prepare("SELECT id, status FROM orders WHERE id = ? AND userId = ?").get(id, req.user.id);
+  if (!o) return res.status(404).json({ error: "Order not found" });
+  if (!["Shipped", "Out for delivery"].includes(o.status)) {
+    return res.status(409).json({ error: "This order can no longer be cancelled" });
+  }
+  db.prepare("UPDATE orders SET status = 'Cancel requested', prevStatus = ? WHERE id = ?").run(
+    o.status,
+    id
+  );
+  res.json({ id, status: "Cancel requested" });
+});
+
+// Customer: request a return (only after Delivered)
+app.post("/orders/:id/return", requireAuth, (req, res) => {
+  const id = Number(req.params.id);
+  const o = db.prepare("SELECT id, status FROM orders WHERE id = ? AND userId = ?").get(id, req.user.id);
+  if (!o) return res.status(404).json({ error: "Order not found" });
+  if (o.status !== "Delivered") {
+    return res.status(409).json({ error: "Only delivered orders can be returned" });
+  }
+  db.prepare("UPDATE orders SET status = 'Return requested' WHERE id = ?").run(id);
+  res.json({ id, status: "Return requested" });
+});
+
 // ---- Admin (only users with role = 'admin') ----
 // The role is read from the database on every request, so removing admin rights takes effect at once.
 function requireAdminUser(req, res, next) {
@@ -738,11 +847,490 @@ app.patch("/admin/orders/:id/status", requireAdminUser, (req, res) => {
   if (!ORDER_STATUSES.includes(status)) {
     return res.status(400).json({ error: `Status must be one of: ${ORDER_STATUSES.join(", ")}` });
   }
-  const r = db.prepare("UPDATE orders SET status = ? WHERE id = ?").run(status, Number(req.params.id));
-  if (r.changes === 0) return res.status(404).json({ error: "Order not found" });
+  const cur = db.prepare("SELECT status FROM orders WHERE id = ?").get(Number(req.params.id));
+  if (!cur) return res.status(404).json({ error: "Order not found" });
+  if (cur.status === "Cancelled") {
+    return res.status(409).json({ error: "This order was cancelled by the customer" });
+  }
+  if (cur.status === "Cancel requested" || cur.status === "Return requested") {
+    return res.status(409).json({ error: "Approve or reject the customer's request first" });
+  }
+  db.prepare("UPDATE orders SET status = ? WHERE id = ?").run(status, Number(req.params.id));
   res.json({ id: Number(req.params.id), status });
 });
 
+// ---- Cancel / return requests (admin) ----
+const REQUEST_STATUS = { cancel: "Cancel requested", return: "Return requested" };
+
+app.get("/admin/requests", requireAdminUser, (req, res) => {
+  const status = REQUEST_STATUS[String(req.query.type || "")];
+  if (!status) return res.status(400).json({ error: "type must be cancel or return" });
+
+  const orders = db.prepare("SELECT * FROM orders WHERE status = ? ORDER BY id DESC").all(status);
+  const itemsOf = db.prepare(
+    `SELECT oi.productId, oi.name, oi.price, oi.qty, p.image, p.sku, p.weight
+     FROM order_items oi LEFT JOIN products p ON p.id = oi.productId
+     WHERE oi.orderId = ?`
+  );
+  res.json(
+    orders.map((o) => ({
+      ...o,
+      address: JSON.parse(o.addressJson),
+      items: itemsOf.all(o.id).map((i) => ({
+        ...i,
+        imageUrl: i.image ? `${BASE_URL}/images/${i.image}` : "",
+      })),
+    }))
+  );
+});
+
+app.post("/admin/requests/:id/decision", requireAdminUser, (req, res) => {
+  const id = Number(req.params.id);
+  const approve = (req.body || {}).approve === true;
+  const o = db.prepare("SELECT id, status, prevStatus FROM orders WHERE id = ?").get(id);
+  if (!o) return res.status(404).json({ error: "Order not found" });
+
+  if (o.status === "Cancel requested") {
+    try {
+      db.exec("BEGIN");
+      let next;
+      if (approve) {
+        next = "Cancelled";
+        const items = db.prepare("SELECT productId, qty FROM order_items WHERE orderId = ?").all(id);
+        const restock = db.prepare(
+          "UPDATE products SET quantity = quantity + ?, posQuantity = posQuantity + ? WHERE id = ?"
+        );
+        for (const i of items) restock.run(i.qty, i.qty, i.productId);
+      } else {
+        next = o.prevStatus || "Shipped";
+      }
+      db.prepare("UPDATE orders SET status = ? WHERE id = ?").run(next, id);
+      db.exec("COMMIT");
+      return res.json({ id, status: next });
+    } catch (e) {
+      try { db.exec("ROLLBACK"); } catch {}
+      return res.status(500).json({ error: "Could not update the request" });
+    }
+  }
+
+  if (o.status === "Return requested") {
+    const next = approve ? "Return approved" : "Delivered";
+    db.prepare("UPDATE orders SET status = ? WHERE id = ?").run(next, id);
+    return res.json({ id, status: next });
+  }
+
+  res.status(409).json({ error: "This order has no pending request" });
+});
+
+// ================= Admin: categories, products, delivery charges =================
+// PASTE THIS BLOCK in server.js, right ABOVE the line:
+//   // Simple admin page: open http://localhost:3000/admin on the laptop
+
+// ---- Categories ----
+function parentNameOf(categoryId) {
+  const c = db.prepare("SELECT id, name, parentId FROM categories WHERE id = ?").get(categoryId);
+  if (!c) return null;
+  if (!c.parentId) return c.name;
+  const p = db.prepare("SELECT name FROM categories WHERE id = ?").get(c.parentId);
+  return p ? p.name : null;
+}
+
+app.get("/admin/categories", requireAdminUser, (req, res) => {
+  const rows = db
+    .prepare(
+      `SELECT c.id, c.name, c.parentId, c.image, p.name AS parentName,
+              (SELECT COUNT(*) FROM products WHERE categoryId = c.id) AS productCount
+       FROM categories c LEFT JOIN categories p ON p.id = c.parentId
+             ORDER BY COALESCE(c.parentId, c.id), c.parentId IS NOT NULL, c.id`
+    )
+    .all();
+  res.json(
+    rows.map((r) => ({
+      ...r,
+      imageUrl: r.image ? `${BASE_URL}/images/${r.image}` : "",
+    }))
+  );
+});
+
+app.post("/admin/categories", requireAdminUser, (req, res) => {
+  const b = req.body || {};
+  const name = String(b.name || "").trim();
+    const parentId = b.parentId == null ? null : Number(b.parentId);
+  const image = String(b.image || "").trim();
+  if (/[\\/]/.test(image)) {
+    return res.status(400).json({ error: "Image must be a file name inside the images folder" });
+  }
+  if (!name) return res.status(400).json({ error: "Enter a category name" });
+  if (parentId !== null) {
+    const p = db.prepare("SELECT id, parentId FROM categories WHERE id = ?").get(parentId);
+    if (!p) return res.status(400).json({ error: "Parent category not found" });
+    if (p.parentId) {
+      return res.status(400).json({ error: "Subcategories can only go under a main category" });
+    }
+  }
+  try {
+        const r = db
+      .prepare("INSERT INTO categories (name, parentId, image) VALUES (?, ?, ?)")
+      .run(name, parentId, image);
+    res.status(201).json({ id: Number(r.lastInsertRowid), name, parentId, image });
+  } catch {
+    res.status(409).json({ error: "A category with this name already exists" });
+  }
+});
+
+app.put("/admin/categories/:id", requireAdminUser, (req, res) => {
+  const id = Number(req.params.id);
+    const name = String((req.body || {}).name || "").trim();
+  const hasImage = (req.body || {}).image !== undefined;
+  const image = String((req.body || {}).image || "").trim();
+  if (/[\\/]/.test(image)) {
+    return res.status(400).json({ error: "Image must be a file name inside the images folder" });
+  }
+  if (!name) return res.status(400).json({ error: "Enter a category name" });
+  const c = db.prepare("SELECT id, parentId FROM categories WHERE id = ?").get(id);
+  if (!c) return res.status(404).json({ error: "Category not found" });
+  try {
+        db.prepare("UPDATE categories SET name = ? WHERE id = ?").run(name, id);
+    if (hasImage) {
+      db.prepare("UPDATE categories SET image = ? WHERE id = ?").run(image, id);
+    }
+    if (!c.parentId) {
+      // products keep the main category name in their text column
+      db.prepare(
+        `UPDATE products SET category = ?
+         WHERE categoryId = ? OR categoryId IN (SELECT id FROM categories WHERE parentId = ?)`
+      ).run(name, id, id);
+    }
+    res.json({ id, name });
+  } catch {
+    res.status(409).json({ error: "A category with this name already exists" });
+  }
+});
+
+app.delete("/admin/categories/:id", requireAdminUser, (req, res) => {
+  const id = Number(req.params.id);
+  const c = db.prepare("SELECT id FROM categories WHERE id = ?").get(id);
+  if (!c) return res.status(404).json({ error: "Category not found" });
+  const subs = db.prepare("SELECT COUNT(*) AS n FROM categories WHERE parentId = ?").get(id).n;
+  if (subs > 0) return res.status(409).json({ error: "Delete its subcategories first" });
+  const prods = db.prepare("SELECT COUNT(*) AS n FROM products WHERE categoryId = ?").get(id).n;
+  if (prods > 0) {
+    return res.status(409).json({ error: `Move or delete its ${prods} product(s) first` });
+  }
+  db.prepare("DELETE FROM categories WHERE id = ?").run(id);
+  res.json({ message: "Category deleted" });
+});
+
+// ---- Products ----
+function readProduct(body) {
+  const b = body || {};
+  const s = (v) => String(v ?? "").trim();
+  const price = Number(b.price);
+  const original =
+    b.originalPrice === "" || b.originalPrice == null ? price : Number(b.originalPrice);
+  const data = {
+    name: s(b.name),
+    price,
+    originalPrice: original,
+    categoryId: Number(b.categoryId),
+    weight: s(b.weight),
+    sku: s(b.sku),
+    quantity: Number(b.quantity ?? 0),
+    image: s(b.image),
+    variantOf: s(b.variantOf),
+  };
+  if (!data.name) return { error: "Enter the product name" };
+  if (!Number.isFinite(data.price) || data.price < 0) return { error: "Enter a valid price" };
+  if (!Number.isFinite(data.originalPrice) || data.originalPrice < 0) {
+    return { error: "Enter a valid original price" };
+  }
+  if (!Number.isInteger(data.quantity) || data.quantity < 0) {
+    return { error: "Quantity must be a whole number" };
+  }
+  if (!Number.isInteger(data.categoryId)) return { error: "Select a category" };
+  if (/[\\/]/.test(data.image)) {
+    return { error: "Image must be a file name inside the images folder" };
+  }
+  return { data };
+}
+
+function saveProduct(req, res, existingId) {
+  const { error, data } = readProduct(req.body);
+  if (error) return res.status(400).json({ error });
+
+  const catText = parentNameOf(data.categoryId);
+  if (!catText) return res.status(400).json({ error: "Category not found" });
+
+  const discount =
+    data.originalPrice > data.price
+      ? Math.round((1 - data.price / data.originalPrice) * 100)
+      : 0;
+  const id = existingId || String(maxId.get().m + 1);
+  const sku = data.sku || `SKU${String(id).padStart(3, "0")}`;
+
+  const dup = db.prepare("SELECT id FROM products WHERE sku = ? AND id != ?").get(sku, id);
+   if (dup) return res.status(409).json({ error: "This SKU is already used by another product" });
+
+  // Size option of another product: share its groupId
+  let groupId = null;
+  if (data.variantOf) {
+    const main = db.prepare("SELECT id, groupId FROM products WHERE id = ?").get(data.variantOf);
+    if (!main) return res.status(400).json({ error: "Main product ID not found" });
+    if (main.id === id) {
+      return res.status(400).json({ error: "A product cannot be a size of itself" });
+    }
+    groupId = main.groupId || main.id;
+    if (!main.groupId) {
+      db.prepare("UPDATE products SET groupId = ? WHERE id = ?").run(main.id, main.id);
+    }
+  }
+
+  if (existingId) {
+    const r = db
+      .prepare(
+        `UPDATE products SET name = ?, price = ?, originalPrice = ?, image = ?, category = ?,
+                 weight = ?, sku = ?, discountPercentage = ?, quantity = ?, posQuantity = ?, categoryId = ?,
+           groupId = COALESCE(?, groupId)
+         WHERE id = ?`
+      )
+      .run(
+        data.name, data.price, data.originalPrice, data.image, catText, data.weight, sku,
+        discount, data.quantity, data.quantity, data.categoryId, groupId, existingId
+      );
+    if (r.changes === 0) return res.status(404).json({ error: "Product not found" });
+  } else {
+       db.prepare(
+      `INSERT INTO products
+       (id, name, price, originalPrice, image, category, weight, sku, discountPercentage, quantity, posQuantity, categoryId, groupId)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(
+      id, data.name, data.price, data.originalPrice, data.image, catText, data.weight, sku,
+      discount, data.quantity, data.quantity, data.categoryId, groupId
+    );
+  }
+  const row = db.prepare("SELECT * FROM products WHERE id = ?").get(id);
+  res.status(existingId ? 200 : 201).json(withImageUrl(row));
+}
+
+app.get("/admin/products", requireAdminUser, (req, res) => {
+  const rows = db
+    .prepare(
+      `SELECT p.*, c.name AS categoryName
+       FROM products p LEFT JOIN categories c ON c.id = p.categoryId
+       ORDER BY CAST(p.id AS INTEGER) DESC`
+    )
+    .all();
+  res.json(rows.map(withImageUrl));
+});
+
+// ---- Image upload (admin) ----
+const IMAGES_DIR = path.join(__dirname, "images");
+fs.mkdirSync(IMAGES_DIR, { recursive: true });
+
+const IMAGE_EXTS = [".jpg", ".jpeg", ".png", ".webp", ".gif", ".heic", ".heif", ".bmp"];
+
+const upload = multer({
+  storage: multer.diskStorage({
+    destination: IMAGES_DIR,
+    filename: (req, file, cb) => {
+      let ext = path.extname(file.originalname).toLowerCase();
+      if (!IMAGE_EXTS.includes(ext)) ext = ".jpg";
+      cb(null, Date.now() + "-" + Math.round(Math.random() * 1e6) + ext);
+    },
+  }),
+  limits: { fileSize: 25 * 1024 * 1024 },
+  fileFilter: (req, file, cb) =>
+    cb(null, file.mimetype.startsWith("image/") || file.mimetype === "application/octet-stream"),
+});
+
+app.post("/admin/upload", requireAdminUser, upload.single("image"), (req, res) => {
+  if (!req.file) return res.status(400).json({ error: "Please choose an image file" });
+  res.json({ filename: req.file.filename });
+});
+
+app.post("/admin/products", requireAdminUser, (req, res) => saveProduct(req, res, null));
+
+app.put("/admin/products/:id", requireAdminUser, (req, res) =>
+  saveProduct(req, res, String(req.params.id))
+);
+
+app.delete("/admin/products/:id", requireAdminUser, (req, res) => {
+  const r = db.prepare("DELETE FROM products WHERE id = ?").run(String(req.params.id));
+  if (r.changes === 0) return res.status(404).json({ error: "Product not found" });
+  res.json({ message: "Product deleted" });
+});
+
+// ---- Banners (home screen) ----
+// ---- Suggested products (from customers) ----
+db.exec(`
+  CREATE TABLE IF NOT EXISTS suggestions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    userId INTEGER,
+    name TEXT NOT NULL,
+    image TEXT DEFAULT '',
+    createdAt TEXT DEFAULT CURRENT_TIMESTAMP
+  )
+`);
+
+// Customer: send a suggestion (multipart: name + optional image)
+app.post("/suggestions", requireAuth, upload.single("image"), (req, res) => {
+  const name = String((req.body || {}).name || "").trim();
+  if (!name) {
+    if (req.file) { try { fs.unlinkSync(req.file.path); } catch {} }
+    return res.status(400).json({ error: "Enter the product name" });
+  }
+  if (name.length > 120) {
+    if (req.file) { try { fs.unlinkSync(req.file.path); } catch {} }
+    return res.status(400).json({ error: "Product name is too long" });
+  }
+  const image = req.file ? req.file.filename : "";
+  const r = db
+    .prepare("INSERT INTO suggestions (userId, name, image) VALUES (?, ?, ?)")
+    .run(req.user.id, name, image);
+  res.status(201).json({ id: Number(r.lastInsertRowid), name, image });
+});
+
+// Admin: all suggestions, newest first
+app.get("/admin/suggestions", requireAdminUser, (req, res) => {
+  const rows = db
+    .prepare(
+      `SELECT s.id, s.name, s.image, s.createdAt,
+              u.name AS userName, u.mobile AS userMobile, u.email AS userEmail
+       FROM suggestions s LEFT JOIN users u ON u.id = s.userId
+       ORDER BY s.id DESC`
+    )
+    .all();
+  res.json(
+    rows.map((r) => ({
+      ...r,
+      imageUrl: r.image ? `${BASE_URL}/images/${r.image}` : "",
+    }))
+  );
+});
+
+// Admin: delete a suggestion
+app.delete("/admin/suggestions/:id", requireAdminUser, (req, res) => {
+  const r = db.prepare("DELETE FROM suggestions WHERE id = ?").run(Number(req.params.id));
+  if (r.changes === 0) return res.status(404).json({ error: "Suggestion not found" });
+  res.json({ message: "Suggestion deleted" });
+});
+
+// ---- Banners (home screen) ----
+db.exec(`
+  CREATE TABLE IF NOT EXISTS banners (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    image TEXT NOT NULL,
+    link TEXT DEFAULT '',
+    createdAt TEXT DEFAULT CURRENT_TIMESTAMP
+  )
+`);
+
+const bannerOut = (b) => ({
+  id: b.id,
+  image: b.image,
+  link: b.link || "",
+  imageUrl: b.image ? `${BASE_URL}/images/${b.image}` : "",
+});
+
+function readBanner(body, requireImage) {
+  const b = body || {};
+  const image = String(b.image ?? "").trim();
+  const link = String(b.link ?? "").trim();
+  if (/[\\/]/.test(image)) {
+    return { error: "Image must be a file name inside the images folder" };
+  }
+  if (requireImage && !image) return { error: "Choose a banner image" };
+  if (link && !/^https?:\/\/\S+$/i.test(link)) {
+    return { error: "Link must start with http:// or https://" };
+  }
+  return { data: { image, link } };
+}
+
+// Public: the home screen reads this
+app.get("/banners", (req, res) => {
+  res.json(db.prepare("SELECT * FROM banners ORDER BY id").all().map(bannerOut));
+});
+
+app.get("/admin/banners", requireAdminUser, (req, res) => {
+  res.json(db.prepare("SELECT * FROM banners ORDER BY id").all().map(bannerOut));
+});
+
+app.post("/admin/banners", requireAdminUser, (req, res) => {
+  const { error, data } = readBanner(req.body, true);
+  if (error) return res.status(400).json({ error });
+  const r = db.prepare("INSERT INTO banners (image, link) VALUES (?, ?)").run(data.image, data.link);
+  const row = db.prepare("SELECT * FROM banners WHERE id = ?").get(Number(r.lastInsertRowid));
+  res.status(201).json(bannerOut(row));
+});
+
+app.put("/admin/banners/:id", requireAdminUser, (req, res) => {
+  const id = Number(req.params.id);
+  const existing = db.prepare("SELECT id FROM banners WHERE id = ?").get(id);
+  if (!existing) return res.status(404).json({ error: "Banner not found" });
+  const { error, data } = readBanner(req.body, false);
+  if (error) return res.status(400).json({ error });
+  if (data.image) {
+    db.prepare("UPDATE banners SET image = ? WHERE id = ?").run(data.image, id);
+  }
+  db.prepare("UPDATE banners SET link = ? WHERE id = ?").run(data.link, id);
+  res.json(bannerOut(db.prepare("SELECT * FROM banners WHERE id = ?").get(id)));
+});
+
+app.delete("/admin/banners/:id", requireAdminUser, (req, res) => {
+  const r = db.prepare("DELETE FROM banners WHERE id = ?").run(Number(req.params.id));
+  if (r.changes === 0) return res.status(404).json({ error: "Banner not found" });
+  res.json({ message: "Banner deleted" });
+});
+
+// ---- Delivery charges (per governorate + optional free-delivery limit) ----
+db.exec(`
+  CREATE TABLE IF NOT EXISTS delivery_charges (
+    governorate TEXT PRIMARY KEY,
+    charge REAL NOT NULL DEFAULT 0
+  )
+`);
+db.exec(`
+  CREATE TABLE IF NOT EXISTS settings (
+    key TEXT PRIMARY KEY,
+    value TEXT
+  )
+`);
+for (const g of GOVERNORATES) {
+  db.prepare("INSERT OR IGNORE INTO delivery_charges (governorate, charge) VALUES (?, 0)").run(g);
+}
+
+function deliveryConfig() {
+  const charges = db.prepare("SELECT governorate, charge FROM delivery_charges").all();
+  charges.sort((a, b) => GOVERNORATES.indexOf(a.governorate) - GOVERNORATES.indexOf(b.governorate));
+  const f = db.prepare("SELECT value FROM settings WHERE key = 'freeDeliveryAbove'").get();
+  return { charges, freeAbove: f ? Number(f.value) : 0 };
+}
+
+// Public: the app can read this at checkout
+app.get("/delivery-charges", (req, res) => res.json(deliveryConfig()));
+
+app.get("/admin/delivery", requireAdminUser, (req, res) => res.json(deliveryConfig()));
+
+app.put("/admin/delivery", requireAdminUser, (req, res) => {
+  const b = req.body || {};
+  const list = Array.isArray(b.charges) ? b.charges : [];
+  const freeAbove = Number(b.freeAbove ?? 0);
+  if (!Number.isFinite(freeAbove) || freeAbove < 0) {
+    return res.status(400).json({ error: "Enter a valid free-delivery amount" });
+  }
+  for (const c of list) {
+    const charge = Number(c.charge);
+    if (!GOVERNORATES.includes(c.governorate) || !Number.isFinite(charge) || charge < 0) {
+      return res.status(400).json({ error: `Invalid charge for ${c.governorate}` });
+    }
+  }
+  const up = db.prepare("UPDATE delivery_charges SET charge = ? WHERE governorate = ?");
+  for (const c of list) up.run(Number(c.charge), c.governorate);
+  db.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('freeDeliveryAbove', ?)").run(
+    String(freeAbove)
+  );
+  res.json(deliveryConfig());
+});
 // Simple admin page: open http://localhost:3000/admin on the laptop
 app.get("/admin", (req, res) => {
   res.type("html").send(`<!doctype html>
@@ -812,7 +1400,6 @@ async function setStatus(id, status) {
 $("load").onclick = load;
 </script></body></html>`);
 });
-
 
 const PORT = 3000;
 const server = app.listen(PORT, "0.0.0.0", () => {
