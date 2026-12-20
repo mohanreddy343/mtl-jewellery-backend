@@ -479,6 +479,9 @@ app.post("/auth/register", (req, res) => {
     .prepare("INSERT INTO users (name, email, passwordHash) VALUES (?, ?, ?)")
     .run(name, cleanEmail, passwordHash);
 
+  if (process.env.ADMIN_EMAIL && cleanEmail === process.env.ADMIN_EMAIL.trim().toLowerCase()) {
+    db.prepare("UPDATE users SET role = 'admin' WHERE id = ?").run(Number(result.lastInsertRowid));
+  }
   const row = { id: Number(result.lastInsertRowid), name, mobile: null, email: cleanEmail };
   res.status(201).json({ token: makeToken(row), user: publicUser(row) });
 });
@@ -495,7 +498,15 @@ app.post("/auth/login", (req, res) => {
 
   // Same message for every failure so attackers can't tell which emails exist
   if (!row || !row.passwordHash || !bcrypt.compareSync(String(password), row.passwordHash)) {
-    return res.status(401).json({ error: "Invalid email or password" });
+     return res.status(401).json({ error: "Invalid email or password" });
+  }
+
+  if (
+    process.env.ADMIN_EMAIL &&
+    cleanEmail === process.env.ADMIN_EMAIL.trim().toLowerCase() &&
+    row.role !== "admin"
+  ) {
+    db.prepare("UPDATE users SET role = 'admin' WHERE id = ?").run(row.id);
   }
 
   res.json({ token: makeToken(row), user: publicUser(row) });
