@@ -1,5 +1,10 @@
-node_modules/
+node_modules
 mtl.db
-mtl.db-shm
 mtl.db-wal
+mtl.db-shm
+*.bak
+mtl.db-journal*
+make-admin.js
+server.backup.js
+patch-for-render.js
 .env
