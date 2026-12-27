@@ -1,4 +1,4 @@
-﻿const express = require("express");
+const express = require("express");
 const cors = require("cors");
 const crypto = require("crypto");
 const bcrypt = require("bcryptjs");
@@ -874,6 +874,8 @@ function requireAdminUser(req, res, next) {
 
 const ORDER_STATUSES = ["Placed", "Confirmed", "Shipped", "Out for delivery", "Delivered"];
 
+const notifyOrder = require("./notifications")(app, db, requireAuth, requireAdminUser);
+
 app.get("/admin/orders", requireAdminUser, (req, res) => {
   const orders = db
     .prepare(
@@ -917,6 +919,7 @@ app.patch("/admin/orders/:id/status", requireAdminUser, (req, res) => {
     return res.status(409).json({ error: "Approve or reject the customer's request first" });
   }
   db.prepare("UPDATE orders SET status = ? WHERE id = ?").run(status, Number(req.params.id));
+  if (status !== cur.status) notifyOrder(Number(req.params.id), `Your order is now: ${status}`);
   res.json({ id: Number(req.params.id), status });
 });
 
@@ -967,6 +970,7 @@ app.post("/admin/requests/:id/decision", requireAdminUser, (req, res) => {
       }
       db.prepare("UPDATE orders SET status = ? WHERE id = ?").run(next, id);
       db.exec("COMMIT");
+      notifyOrder(id, `Your request was ${approve ? "approved" : "rejected"}`);
       return res.json({ id, status: next });
     } catch (e) {
       try { db.exec("ROLLBACK"); } catch {}
@@ -977,7 +981,8 @@ app.post("/admin/requests/:id/decision", requireAdminUser, (req, res) => {
   if (o.status === "Return requested") {
     const next = approve ? "Return approved" : "Delivered";
     db.prepare("UPDATE orders SET status = ? WHERE id = ?").run(next, id);
-    return res.json({ id, status: next });
+    notifyOrder(id, `Your request was ${approve ? "approved" : "rejected"}`);
+      return res.json({ id, status: next });
   }
 
   res.status(409).json({ error: "This order has no pending request" });
