@@ -686,6 +686,33 @@ try {
   // column already exists
 }
 
+try {
+  db.exec("ALTER TABLE orders ADD COLUMN mapUrl TEXT");
+} catch {
+  // column already exists
+}
+
+// Google Maps link: exact pin if the app sent lat/lng, otherwise a search by address text
+function buildMapUrl(a) {
+  a = a || {};
+  const hasPin = a.lat != null && a.lat !== "" && a.lng != null && a.lng !== "";
+  const lat = Number(a.lat);
+  const lng = Number(a.lng);
+  if (hasPin && Number.isFinite(lat) && Number.isFinite(lng) &&
+      Math.abs(lat) <= 90 && Math.abs(lng) <= 180) {
+    return `https://www.google.com/maps/search/?api=1&query=${lat},${lng}`;
+  }
+  const parts = [
+    a.building && `Building ${a.building}`,
+    a.street && `Street ${a.street}`,
+    a.block && `Block ${a.block}`,
+    a.area,
+    a.governorate,
+    "Kuwait",
+  ].filter(Boolean);
+  return `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(parts.join(", "))}`;
+}
+
 // ---- One-time: make product ids 4 digits (1 -> 1001, 2 -> 1002 ...) ----
 // Safe to run on every start: it only touches ids below 1000.
 try {
@@ -747,19 +774,21 @@ app.post("/orders", requireAuth, (req, res) => {
     total += p.price * qty;
   }
 
+   const mapUrl = buildMapUrl(address);
   try {
     db.exec("BEGIN");
     const r = db
       .prepare(
-        `INSERT INTO orders (userId, customerName, phone, addressJson, paymentMethod, total)
-         VALUES (?, ?, ?, ?, 'Cash on Delivery', ?)`
+        `INSERT INTO orders (userId, customerName, phone, addressJson, paymentMethod, total, mapUrl)
+         VALUES (?, ?, ?, ?, 'Cash on Delivery', ?, ?)`
       )
       .run(
         req.user ? req.user.id : null,
         String(address.name || ""),
         String(address.phone || ""),
         JSON.stringify(address),
-        total
+        total,
+        mapUrl
       );
     const orderId = Number(r.lastInsertRowid);
 
@@ -776,7 +805,7 @@ app.post("/orders", requireAuth, (req, res) => {
       reduceStock.run(qty, qty, p.id);
     }
     db.exec("COMMIT");
-    res.status(201).json({ orderId, total, status: "Placed" });
+    res.status(201).json({ orderId, total, status: "Placed", mapUrl });
   } catch (e) {
     try { db.exec("ROLLBACK"); } catch {}
     console.error("Order error:", e.message);
@@ -846,14 +875,31 @@ function requireAdminUser(req, res, next) {
 const ORDER_STATUSES = ["Placed", "Confirmed", "Shipped", "Out for delivery", "Delivered"];
 
 app.get("/admin/orders", requireAdminUser, (req, res) => {
-  const orders = db.prepare("SELECT * FROM orders ORDER BY id DESC").all();
-  const itemsOf = db.prepare("SELECT name, price, qty FROM order_items WHERE orderId = ?");
+  const orders = db
+    .prepare(
+      `SELECT o.*, u.name AS userName, u.email AS userEmail, u.mobile AS userMobile
+       FROM orders o LEFT JOIN users u ON u.id = o.userId
+       ORDER BY o.id DESC`
+    )
+    .all();
+  const itemsOf = db.prepare(
+    `SELECT oi.productId, oi.name, oi.price, oi.qty, p.image, p.sku, p.weight
+     FROM order_items oi LEFT JOIN products p ON p.id = oi.productId
+     WHERE oi.orderId = ?`
+  );
   res.json(
-    orders.map((o) => ({
-      ...o,
-      address: JSON.parse(o.addressJson),
-      items: itemsOf.all(o.id),
-    }))
+    orders.map((o) => {
+      const address = JSON.parse(o.addressJson);
+      return {
+        ...o,
+        address,
+        mapUrl: o.mapUrl || buildMapUrl(address),
+        items: itemsOf.all(o.id).map((i) => ({
+          ...i,
+          imageUrl: i.image ? `${BASE_URL}/images/${i.image}` : "",
+        })),
+      };
+    })
   );
 });
 
