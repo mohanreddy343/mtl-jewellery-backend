@@ -12,6 +12,7 @@ const app = express();
 app.use(cors());
 app.use(express.json());
 app.use("/images", express.static(path.join(process.env.DATA_DIR || __dirname, "images")));
+app.use("/images", express.static(path.join(__dirname, "images")));
 app.use("/videos", express.static("videos"));
 
 // Change this if your laptop IP changes (run ipconfig to check)
