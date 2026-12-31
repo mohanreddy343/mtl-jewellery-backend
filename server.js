@@ -1427,13 +1427,9 @@ app.put("/admin/delivery", requireAdminUser, (req, res) => {
     up.run(Number(c.charge), c.governorate);
     for (const a of c.areas || []) {
       if (a.charge == null) del.run(c.governorate, a.area);
-      else put.run(c.governorate, a.area, Number(a.charge));
+            else put.run(c.governorate, a.area, Number(a.charge));
     }
   }
-    }
-  }
-  const up = db.prepare("UPDATE delivery_charges SET charge = ? WHERE governorate = ?");
-  for (const c of list) up.run(Number(c.charge), c.governorate);
   db.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('freeDeliveryAbove', ?)").run(
     String(freeAbove)
   );
