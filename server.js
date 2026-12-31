@@ -1366,11 +1366,38 @@ for (const g of GOVERNORATES) {
   db.prepare("INSERT OR IGNORE INTO delivery_charges (governorate, charge) VALUES (?, 0)").run(g);
 }
 
+const AREAS = {
+  "Capital (Al Asimah)": ["Kuwait City","Sharq","Dasman","Mirqab","Salhiya","Qibla","Abdullah Al-Salem","Daiya","Shamiya","Rawda","Adailiya","Khaldiya","Kaifan","Faiha","Qadsiya","Mansouriya","Nuzha","Shuwaikh","Sulaibikhat","Doha","Yarmouk","Qortuba","Surra"],
+  "Hawalli": ["Hawalli","Salmiya","Jabriya","Rumaithiya","Salwa","Bayan","Mishref","Shaab","Bidaa","Maidan Hawalli","Siddiq","Zahra","Hateen","Salam","Shuhada"],
+  "Farwaniya": ["Farwaniya","Khaitan","Jleeb Al-Shuyoukh","Abraq Khaitan","Andalus","Ardiya","Rabiya","Omariya","Rigai","Sabah Al-Nasser","Ishbiliya","Dajeej","Firdous"],
+  "Ahmadi": ["Ahmadi","Fahaheel","Mangaf","Abu Halifa","Fintas","Mahboula","Riqqa","Sabahiya","Hadiya","Egaila","Wafra","Fahad Al-Ahmad","Ali Sabah Al-Salem","Sabah Al-Ahmad","Jaber Al-Ali","Dhaher"],
+  "Jahra": ["Jahra","Naseem","Qasr","Saad Al-Abdullah","Sulaibiya","Oyoun","Waha","Taima","Nahda","Amghara"],
+  "Mubarak Al-Kabeer": ["Mubarak Al-Kabeer","Qurain","Qusour","Adan","Sabah Al-Salem","Messila","Funaitees","Abu Fatira","Abu Al Hasaniya"],
+};
+db.exec(`CREATE TABLE IF NOT EXISTS delivery_area_charges (
+  governorate TEXT NOT NULL, area TEXT NOT NULL, charge REAL NOT NULL,
+  PRIMARY KEY (governorate, area))`);
+
 function deliveryConfig() {
-  const charges = db.prepare("SELECT governorate, charge FROM delivery_charges").all();
-  charges.sort((a, b) => GOVERNORATES.indexOf(a.governorate) - GOVERNORATES.indexOf(b.governorate));
+  const base = db.prepare("SELECT charge FROM delivery_charges WHERE governorate = ?");
+  const own = db.prepare("SELECT charge FROM delivery_area_charges WHERE governorate = ? AND area = ?");
   const f = db.prepare("SELECT value FROM settings WHERE key = 'freeDeliveryAbove'").get();
-  return { charges, freeAbove: f ? Number(f.value) : 0 };
+  return {
+    charges: GOVERNORATES.map((g) => ({
+      governorate: g,
+      charge: base.get(g)?.charge ?? 0,
+      areas: AREAS[g].map((a) => ({ area: a, charge: own.get(g, a)?.charge ?? null })),
+    })),
+    freeAbove: f ? Number(f.value) : 0,
+  };
+}
+
+function deliveryFee(address, subtotal) {
+  const cfg = deliveryConfig();
+  if (cfg.freeAbove > 0 && subtotal >= cfg.freeAbove) return 0;
+  const g = cfg.charges.find((c) => c.governorate === address.governorate);
+  if (!g) return 0;
+  return g.areas.find((a) => a.area === address.area)?.charge ?? g.charge;
 }
 
 // Public: the app can read this at checkout
@@ -1385,10 +1412,24 @@ app.put("/admin/delivery", requireAdminUser, (req, res) => {
   if (!Number.isFinite(freeAbove) || freeAbove < 0) {
     return res.status(400).json({ error: "Enter a valid free-delivery amount" });
   }
+   const ok = (v) => Number.isFinite(Number(v)) && Number(v) >= 0;
   for (const c of list) {
-    const charge = Number(c.charge);
-    if (!GOVERNORATES.includes(c.governorate) || !Number.isFinite(charge) || charge < 0) {
+    if (!GOVERNORATES.includes(c.governorate) || !ok(c.charge) ||
+        (c.areas || []).some((a) => !AREAS[c.governorate].includes(a.area) ||
+          (a.charge != null && !ok(a.charge)))) {
       return res.status(400).json({ error: `Invalid charge for ${c.governorate}` });
+    }
+  }
+  const up = db.prepare("UPDATE delivery_charges SET charge = ? WHERE governorate = ?");
+  const del = db.prepare("DELETE FROM delivery_area_charges WHERE governorate = ? AND area = ?");
+  const put = db.prepare("INSERT OR REPLACE INTO delivery_area_charges VALUES (?, ?, ?)");
+  for (const c of list) {
+    up.run(Number(c.charge), c.governorate);
+    for (const a of c.areas || []) {
+      if (a.charge == null) del.run(c.governorate, a.area);
+      else put.run(c.governorate, a.area, Number(a.charge));
+    }
+  }
     }
   }
   const up = db.prepare("UPDATE delivery_charges SET charge = ? WHERE governorate = ?");
