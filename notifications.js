@@ -3,6 +3,7 @@ const { initializeApp, cert } = require("firebase-admin/app");
 const { getMessaging } = require("firebase-admin/messaging");
 
 module.exports = function (app, db, requireAuth, requireAdminUser) {
+  const BASE_URL = process.env.BASE_URL || process.env.RENDER_EXTERNAL_URL || "http://localhost:3000";
   let ready = false;
   try {
     initializeApp({ credential: cert(JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT)) });
@@ -36,10 +37,25 @@ module.exports = function (app, db, requireAuth, requireAdminUser) {
   app.post("/admin/notifications", requireAdminUser, async (req, res) => {
     const title = String((req.body || {}).title || "").trim();
     const body = String((req.body || {}).body || "").trim();
-    if (!title || !body) return res.status(400).json({ error: "Enter a title and message" });
+        if (!title || !body) return res.status(400).json({ error: "Enter a title and message" });
+    const image = String((req.body || {}).image || "").trim();
+    const link = String((req.body || {}).link || "").trim();
+    if (/[\\/]/.test(image)) return res.status(400).json({ error: "Invalid image name" });
+    if (link && !/^https?:\/\/\S+$/i.test(link)) {
+      return res.status(400).json({ error: "Link must start with http:// or https://" });
+    }
     if (!ready) return res.status(503).json({ error: "Firebase is not set up on the server" });
     try {
-      await getMessaging().send({ topic: "all", notification: { title, body } });
+            const message = { topic: "all", notification: { title, body }, data: { link } };
+      if (image) {
+        const imageUrl = `${BASE_URL}/images/${image}`;
+        message.notification.imageUrl = imageUrl;
+        message.apns = {
+          payload: { aps: { mutableContent: true } },
+          fcmOptions: { imageUrl },
+        };
+      }
+      await getMessaging().send(message);
       res.json({ ok: true });
     } catch (e) {
       console.error("Broadcast failed:", e.message);
