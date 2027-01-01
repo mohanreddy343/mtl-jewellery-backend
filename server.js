@@ -516,6 +516,34 @@ app.post("/auth/login", (req, res) => {
   res.json({ token: makeToken(row), user: publicUser(row) });
 });
 
+let pwFails = 0, pwLockedUntil = 0;
+const sha = (v) => crypto.createHash("sha256").update(String(v)).digest();
+
+app.post("/auth/admin/change-password", (req, res) => {
+  if (Date.now() < pwLockedUntil) {
+    return res.status(429).json({ error: "Too many attempts. Try again in 15 minutes" });
+  }
+  const { email, currentPassword, recoveryKey, newPassword } = req.body || {};
+  if (String(newPassword || "").length < 8) {
+    return res.status(400).json({ error: "New password must be at least 8 characters" });
+  }
+  const u = db
+    .prepare("SELECT id, passwordHash FROM users WHERE email = ? AND role = 'admin'")
+    .get(String(email || "").trim().toLowerCase());
+  const key = process.env.ADMIN_RECOVERY_KEY || "";
+  const ok = u && (recoveryKey
+    ? key.length >= 12 && crypto.timingSafeEqual(sha(recoveryKey), sha(key))
+    : !!u.passwordHash && bcrypt.compareSync(String(currentPassword || ""), u.passwordHash));
+  if (!ok) {
+    if (++pwFails >= 5) { pwFails = 0; pwLockedUntil = Date.now() + 15 * 60 * 1000; }
+    return res.status(400).json({ error: "Details are incorrect" });
+  }
+  pwFails = 0;
+  db.prepare("UPDATE users SET passwordHash = ? WHERE id = ?")
+    .run(bcrypt.hashSync(String(newPassword), 10), u.id);
+  res.json({ message: "Password updated" });
+});
+
 // Example protected route
 app.get("/auth/me", requireAuth, (req, res) => {
   const row = db
@@ -748,6 +776,8 @@ function optionalAuth(req, res, next) {
 }
 
 // Place an order. Body: { items: [{productId, qty}], address: {...}, paymentMethod }
+try { db.exec("ALTER TABLE orders ADD COLUMN deliveryCharge REAL DEFAULT 0"); } catch {}
+
 app.post("/orders", requireAuth, (req, res) => {
   const { items, address } = req.body || {};
   if (!Array.isArray(items) || items.length === 0) {
@@ -775,21 +805,24 @@ app.post("/orders", requireAuth, (req, res) => {
     total += p.price * qty;
   }
 
-   const mapUrl = buildMapUrl(address);
+     const delivery = deliveryFee(address, total);
+  total = Math.round((total + delivery) * 1000) / 1000;
+  const mapUrl = buildMapUrl(address);
   try {
     db.exec("BEGIN");
     const r = db
       .prepare(
-        `INSERT INTO orders (userId, customerName, phone, addressJson, paymentMethod, total, mapUrl)
-         VALUES (?, ?, ?, ?, 'Cash on Delivery', ?, ?)`
+                `INSERT INTO orders (userId, customerName, phone, addressJson, paymentMethod, total, mapUrl, deliveryCharge)
+         VALUES (?, ?, ?, ?, 'Cash on Delivery', ?, ?, ?)`
       )
       .run(
         req.user ? req.user.id : null,
         String(address.name || ""),
         String(address.phone || ""),
         JSON.stringify(address),
-        total,
-        mapUrl
+              total,
+        mapUrl,
+        delivery
       );
     const orderId = Number(r.lastInsertRowid);
 
@@ -806,7 +839,8 @@ app.post("/orders", requireAuth, (req, res) => {
       reduceStock.run(qty, qty, p.id);
     }
     db.exec("COMMIT");
-    res.status(201).json({ orderId, total, status: "Placed", mapUrl });
+        console.log("ORDER:", address.governorate, "/", address.area, "delivery =", delivery);
+    res.status(201).json({ orderId, total, deliveryCharge: delivery, status: "Placed", mapUrl });
   } catch (e) {
     try { db.exec("ROLLBACK"); } catch {}
     console.error("Order error:", e.message);
@@ -1510,7 +1544,7 @@ if (process.env.ADMIN_EMAIL && process.env.ADMIN_PASSWORD) {
   const hash = bcrypt.hashSync(String(process.env.ADMIN_PASSWORD), 10);
   const u = db.prepare("SELECT id FROM users WHERE email = ?").get(adminEmail);
   if (u) {
-    db.prepare("UPDATE users SET passwordHash = ?, role = 'admin' WHERE id = ?").run(hash, u.id);
+       db.prepare("UPDATE users SET passwordHash = COALESCE(passwordHash, ?), role = 'admin' WHERE id = ?").run(hash, u.id);
   } else {
     db.prepare("INSERT INTO users (name, email, passwordHash, role) VALUES ('Admin', ?, ?, 'admin')")
       .run(adminEmail, hash);
